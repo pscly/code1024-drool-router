@@ -76,6 +76,68 @@ class WorkerTests(unittest.TestCase):
                          [manual_id, "timer-2030-01-02-1300", "timer-2030-01-02-0800"])
         self.assertTrue(all(r["rows"][0]["account"] == "account-1" for r in runs))
 
+    def test_temporary_failure_rechecks_binding_and_retries_up_to_five_times(self):
+        failure = self.probe.ProbeError("UPSTREAM_INCOMPLETE")
+        with patch.object(self.worker, "read_db", side_effect=self.sample) as db, \
+             patch.object(self.probe, "draw", side_effect=failure) as draw, \
+             patch.object(self.worker.time, "sleep") as sleep:
+            self.assertEqual(self.collect(13, slot="1300"), 1)
+        self.assertEqual(draw.call_count, 6)
+        self.assertEqual(db.call_count, 7)
+        self.assertEqual(sleep.call_count, 5)
+        row = json.loads(self.report_path.read_text())["days"][0]["rows"][0]
+        self.assertEqual((row["status"], row["code"], row["attempts"]),
+                         ("error", "UPSTREAM_INCOMPLETE", 6))
+
+    def test_auto_retry_uses_latest_binding_after_transient_failure(self):
+        new_proxy = {**self.proxy, "id": 9}
+        rebound = {**self.account, "proxy_id": 9}
+        snapshots = [[{"id": self.account["id"], "name": "Fixture"}],
+                     self.sample(self.worker.SNAPSHOT_SQL, 1),
+                     {"account": rebound, "proxy": new_proxy}]
+        result = {"html": "<svg></svg>", "input_tokens": 1, "output_tokens": 2}
+        with patch.object(self.worker, "read_db", side_effect=snapshots), \
+             patch.object(self.probe, "draw", side_effect=[
+                 self.probe.ProbeError("UPSTREAM_INCOMPLETE"), result]) as draw, \
+             patch.object(self.worker.time, "sleep"):
+            self.assertEqual(self.collect(13, slot="1300"), 0)
+        self.assertEqual(draw.call_count, 2)
+        draw.assert_called_with(rebound, new_proxy)
+        row = json.loads(self.report_path.read_text())["days"][0]["rows"][0]
+        self.assertEqual((row["status"], row["attempts"], row["proxy_id"]), ("ok", 2, 9))
+
+    def test_manual_retry_updates_only_target_and_replayed_id_is_free(self):
+        good = self.worker.new_row(2, "Already passed")
+        good.update(status="ok", html="<svg></svg>")
+        bad = self.worker.new_row(1, "Needs retry")
+        bad.update(status="error", code="UPSTREAM_INCOMPLETE")
+        report = self.worker.new_report()
+        run = "timer-2030-01-02-1300"
+        report["days"].append({
+            **self.worker.test_parameters(), "run_id": run, "status": "partial",
+            "date": "2030-01-02", "rows": [good, bad],
+        })
+        self.worker.save_report(report, self.report_path)
+        request_id = uuid4().hex
+        current = datetime(2030, 1, 2, 13, tzinfo=self.worker.SHANGHAI)
+        result = {"html": "<svg></svg>", "input_tokens": 1, "output_tokens": 2}
+        accepted = MagicMock()
+        with patch.object(self.worker, "now", return_value=current), \
+             patch.object(self.worker, "read_db", side_effect=self.sample) as db, \
+             patch.object(self.probe, "draw", return_value=result) as draw:
+            self.assertFalse(self.worker.retry_account(
+                self.report_path, run, "account-2", uuid4().hex, accepted))
+            for _ in range(2):
+                self.assertTrue(self.worker.retry_account(
+                    self.report_path, run, "account-1", request_id, accepted))
+        draw.assert_called_once_with(self.account, self.proxy)
+        db.assert_called_once_with(self.worker.SNAPSHOT_SQL, 1)
+        self.assertEqual(accepted.call_count, 2)
+        updated = json.loads(self.report_path.read_text())["days"][0]
+        self.assertEqual(updated["status"], "complete")
+        self.assertEqual(updated["rows"][0], good)
+        self.assertEqual(updated["rows"][1]["status"], "ok")
+
     def test_legacy_morning_and_cross_midnight_wait(self):
         day = {"date": "2030-01-02", "source": "timer", "run_id": "timer-2030-01-02",
                "started_at": "2030-01-02T09:00:00+08:00", "finished_at": "2030-01-02T09:02:00+08:00",

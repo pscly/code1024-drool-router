@@ -80,6 +80,8 @@ sudo systemctl enable --now pelican-example-view.service pelican-example-manual.
    systemctl list-timers 'pelican-example-*.timer'
    ```
 
+上游响应未完成、超时、网络故障、HTTP 408/429 或 5xx 等临时错误会自动重试，首次请求失败后最多再尝试五次。每次重读该账号的当前代理绑定。最近七天内，参数与当前配置一致的失败轮次可在账号卡片上点「重试此账号」，结果更新在原轮次中。
+
 报告保存在 `/var/lib/pelican-inspector/<slug>/`，包括账号显示名和作品。最近七个自然日使用活动报告，更早的轮次在后续采集时归档，仍可从目录查看。备份时保留整个实例目录和访问权限。页面把模型作品置于禁用脚本的沙箱中，保留可显示的内联 SVG 和动画。
 
 ## 离线验证

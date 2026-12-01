@@ -137,6 +137,7 @@ def published(path, only=None, metadata=False):
         # Keep the legacy aggregate bounded. Older works are served by run ID.
         items = recent.items()
     days = []
+    today = datetime.now(SHANGHAI).date()
     for run_id, batch in items:
         item = batch_meta(run_id, batch)
         if not metadata:
@@ -147,6 +148,15 @@ def published(path, only=None, metadata=False):
             for row in batch['rows']:
                 name = row.get('account_name')
                 public = {k: row.get(k) for k in ('status', 'duration_ms', 'input_tokens', 'output_tokens')}
+                account_key = row.get('account')
+                attempts = row.get('attempts')
+                public['attempts'] = attempts if type(attempts) is int and attempts > 0 else None
+                if (run_id in recent and row.get('status') in {'error', 'interrupted'}
+                        and isinstance(batch.get('instructions'), str)
+                        and isinstance(account_key, str)
+                        and re.fullmatch(r'[A-Za-z]+-[1-9][0-9]{0,18}', account_key)
+                        and today - timedelta(days=6) <= datetime.fromisoformat(batch['date']).date() <= today):
+                    public['retry_key'] = account_key
                 pid = row.get('proxy_id')
                 public['proxy_id'] = pid if type(pid) is int and pid > 0 else None
                 public['reason'] = reason(row.get('code'))
@@ -234,6 +244,7 @@ main.controls {display:flex;align-items:center;justify-content:space-between;fle
 .no-art strong,.no-art small {display:block}
 .no-art small {margin-top:5px}
 .tile-foot {border-top:1px solid var(--rule);padding:9px 12px 10px;min-width:0;display:grid;gap:3px}
+.account-retry {justify-self:start;margin-top:4px}
 .account-name {margin:0;font-size:14px;font-weight:680;line-height:1.35;overflow-wrap:anywhere}
 .facts {display:flex;align-items:center;flex-wrap:wrap;gap:2px 9px;color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums}
 .result {display:inline-flex;align-items:center;gap:5px}
@@ -254,7 +265,7 @@ function fail(message){area.replaceChildren();msg.textContent=message}
 function clockValue(value){return value?new Date(value).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):''}
 const rowSnapshots=new WeakMap();
 function element(tag,className,text){const el=node(tag,text);el.className=className;return el}
-function makeTile(row){
+function makeTile(row,canRetry){
  const tile=element('article','account-tile');tile.dataset.status=row.status;
  const canvas=element('div','canvas');
  if(row.preview){
@@ -269,6 +280,7 @@ function makeTile(row){
  const foot=element('footer','tile-foot'),facts=element('div','facts');
  foot.append(element('h3','account-name',row.account));
  facts.append(element('span','result',statuses[row.status]||'状态未知'));
+ if(row.attempts>1)facts.append(node('span','已尝试 '+row.attempts+' 次'));
  if(row.proxy_id)facts.append(node('span','代理 #'+row.proxy_id));
  if(Number.isFinite(row.duration_ms))facts.append(node('span',(row.duration_ms/1000).toFixed(1)+' 秒'));
  if(Number.isFinite(row.input_tokens)&&Number.isFinite(row.output_tokens)){
@@ -276,7 +288,14 @@ function makeTile(row){
   tokens.title='输入 '+row.input_tokens+' · 输出 '+row.output_tokens;facts.append(tokens);
  }
  if(row.script_omitted){const note=node('span','脚本已过滤');note.title='作品保留 SVG 和 CSS 动画，依赖 JavaScript 的动作不会播放。';facts.append(note)}
- foot.append(facts);tile.append(canvas,foot);return tile;
+ foot.append(facts);
+ if(canRetry&&row.retry_key){
+  const retry=element('button','account-retry','重试此账号');
+  retry.setAttribute('aria-label','重试 '+row.account);
+  retry.onclick=()=>retryAccount(row,retry);
+  foot.append(retry);
+ }
+ tile.append(canvas,foot);return tile;
 }
 function paintBatch(panel,batch){
  let head=panel.querySelector('.batch-head'),cards=panel.querySelector('.cards');
@@ -296,9 +315,10 @@ function paintBatch(panel,batch){
  if(batch.comparison_sample)head.append(element('p','batch-note','旧题对照样本 · 1 个账号'));
  if(batch.reason)head.append(element('p','batch-note',batch.reason));
  batch.rows.forEach((row,index)=>{
-  const previous=cards.children[index],snapshot=JSON.stringify(row);
+  const canRetry=panel.classList.contains('current')&&batch.status!=='running';
+  const previous=cards.children[index],snapshot=JSON.stringify([row,canRetry]);
   if(previous&&rowSnapshots.get(previous)===snapshot)return;
-  const tile=makeTile(row);rowSnapshots.set(tile,snapshot);
+  const tile=makeTile(row,canRetry);rowSnapshots.set(tile,snapshot);
   if(previous)previous.replaceWith(tile);else cards.append(tile);
  });
  while(cards.children.length>batch.rows.length)cards.lastElementChild.remove();
@@ -348,6 +368,30 @@ button.addEventListener('click',async()=>{
  }catch(e){confirming=false;msg.textContent=e.message||'网络中断，可按原请求重试。';button.disabled=false;timer=setTimeout(controls,12000)}
  finally{posting=false}
 });
+let retryPosting=false;
+async function retryAccount(row,trigger){
+ if(retryPosting||!inMenu())return;
+ retryPosting=true;trigger.disabled=true;
+ const key=storageKey+':retry:'+runId+':'+row.retry_key;
+ const id=sessionStorage.getItem(key)||crypto.randomUUID().replaceAll('-','');
+ sessionStorage.setItem(key,id);
+ try{
+  const res=await call('run',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({request_id:id,run_id:runId,account_key:row.retry_key})});
+  if(res.status===202){
+   const ack=await res.json();
+   if(ack.run_id!==id)throw new Error('受理回执与本次请求不符。');
+   sessionStorage.removeItem(key);
+   await loadRun();
+  }else if(res.status===409){
+   msg.textContent='已有检测正在运行。请稍后再试。';
+  }else if(res.status===422){
+   sessionStorage.removeItem(key);
+   msg.textContent='该账号的结果已变化，或此轮题目和当前配置不同。请刷新查看。';
+  }else throw new Error('暂时未能确认提交，可以按原请求重试。');
+ }catch(e){msg.textContent=e.message}
+ finally{retryPosting=false;trigger.disabled=false}
+}
 function setupRun(){
  const tools=element('div','run-tools'),grid=element('div','compare'),current=element('section','batch current'),other=element('section','batch other');
  other.hidden=true;grid.append(current,other);

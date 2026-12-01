@@ -12,7 +12,7 @@ import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 class IdentityService(BaseHTTPRequestHandler):
@@ -145,6 +145,27 @@ class ViewerTests(unittest.TestCase):
             self.assertEqual(status, expected)
         for malformed in ({'request_id': 'no'}, {'request_id': 'b' * 32, 'token': 'extra'}):
             self.assertEqual(self.request('POST', path, 'sample-admin', origins, malformed)[0], 400)
+
+    def test_account_retry_rejects_invalid_targets_and_forwards_only_keys(self):
+        path = self.cfg.prefix + 'run'
+        origin = (self.cfg.origin,)
+        payload = {'request_id': 'b' * 32, 'run_id': 'timer-2030-01-02-1300', 'account_key': 'account-3'}
+        self.assertEqual(self.request('POST', path, 'sample-user', origin, payload)[0], 403)
+        self.assertEqual(self.request('POST', path, 'sample-admin', origin,
+                                      {**payload, 'account_key': 'account-3\nextra'})[0], 400)
+        self.assertEqual(self.request('POST', path, 'sample-admin', origin,
+                                      {**payload, 'run_id': 'timer-2030-02-31-1300'})[0], 400)
+        from manual_request import socket as runner_socket
+        original = runner_socket.socket
+        with patch.object(runner_socket, 'socket') as factory:
+            worker_conn = MagicMock()
+            worker_conn.__enter__.return_value = worker_conn
+            worker_conn.makefile.return_value.__enter__.return_value.readline.return_value = b'ineligible\n'
+            factory.side_effect = lambda family=socket.AF_INET, *args, **kwargs: (
+                worker_conn if family == socket.AF_UNIX else original(family, *args, **kwargs))
+            self.assertEqual(self.request('POST', path, 'sample-admin', origin, payload)[0], 422)
+            worker_conn.sendall.assert_called_once_with(
+                f"{payload['request_id']} {payload['run_id']} {payload['account_key']}\n".encode())
 
     def test_only_request_id_is_delivered_to_local_runner(self):
         request_id = 'b' * 32

@@ -250,7 +250,7 @@ def collect(path: Path, manual_id: str | None = None,
             if on_started is not None:
                 on_started()
             return 0 if archived["status"] == "complete" else 1
-    parameters = {"prompt": probe.PROMPT, "effort": probe.EFFORT, "model": probe.MODEL, "instructions": probe.INSTRUCTIONS}
+    parameters = test_parameters()
     if day is None:
         day = {**parameters, "date": today.isoformat(), "run_id": run_id,
                "source": "manual" if manual_id else "timer", "started_at": stamp(),
@@ -302,46 +302,119 @@ def collect(path: Path, manual_id: str | None = None,
         if now().date() != today:
             row.update(status="skipped", code="MISSED_WINDOW", finished_at=stamp())
             continue
-        account_id = int(row["account"].removeprefix("account-"))
-        try:
-            snapshot = read_db(SNAPSHOT_SQL, account_id)
-        except ReadError:
-            row.update(status="pending", code="DATABASE_READ_FAILED")
-            continue
-        if not snapshot or "skip" in snapshot:
-            row.update(status="skipped", code=(snapshot or {}).get("skip", "LEFT_GROUP"),
-                       finished_at=stamp())
-            save_report(report, path)
-            continue
-        row.update(status="running", code=None, proxy_id=snapshot["proxy"]["id"])
-        save_report(report, path)  # Persist before sending any billable traffic.
-        if now().date() != today:
-            row.update(status="skipped", code="MISSED_WINDOW", finished_at=stamp())
-            save_report(report, path)
-            continue
-        started = time.monotonic()
-        try:
-            result = probe.draw(snapshot["account"], snapshot["proxy"])
-            html = result["html"]
-            valid = bool(re.search(r"<svg\b[^>]*>[\s\S]*?</svg\s*>", html, re.IGNORECASE))
-            row.update(status="ok" if valid else "review", code=None if valid else "SVG_MISSING",
-                       html=html, input_tokens=result["input_tokens"], output_tokens=result["output_tokens"])
-            if result.get("upstream_effort"):
-                row["upstream_effort"] = result["upstream_effort"]
-        except probe.ProbeError as exc:
-            code = getattr(exc, "code", str(exc))
-            row.update(status="error", code=code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", code) else "PROBE_ERROR")
-        except Exception:
-            row.update(status="error", code="PROBE_ERROR")
-        finally:
-            del snapshot
-        row.update(duration_ms=round((time.monotonic() - started)*1000), finished_at=stamp())
-        save_report(report, path)
+        collect_row(report, path, row, today)
     finish_day(day)
     if any(r["status"] == "pending" for r in day["rows"]):
         day["code"] = "DATABASE_READ_FAILED"
     save_report(report, path)
     return 0 if day["status"] == "complete" else 1
+
+
+RETRY_DELAYS = (5, 10, 20, 40, 60)
+RETRYABLE_ERRORS = {
+    "DATABASE_READ_FAILED", "UPSTREAM_INCOMPLETE", "UPSTREAM_TIMEOUT",
+    "NETWORK_ERROR", "STREAM_INTERRUPTED", "REQUEST_DEADLINE",
+    "PROXY_CONNECTION_FAILED", "EMPTY_RESPONSE", "UPSTREAM_MARKUP_PAGE",
+}
+
+
+def retryable(code):
+    return (code in RETRYABLE_ERRORS or code in {"UPSTREAM_HTTP_408", "UPSTREAM_HTTP_429"}
+            or bool(re.fullmatch(r"UPSTREAM_HTTP_5[0-9]{2}", code or "")))
+
+
+def test_parameters():
+    return {"prompt": probe.PROMPT, "effort": probe.EFFORT, "model": probe.MODEL, "instructions": probe.INSTRUCTIONS}
+
+
+def collect_row(report, path, row, today):
+    account_id = int(row["account"].removeprefix("account-"))
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        if now().date() != today:
+            row.update(status="skipped", code="MISSED_WINDOW", finished_at=stamp())
+            save_report(report, path)
+            return
+        row.update(status="running", code=None, finished_at=None, attempts=attempt + 1)
+        save_report(report, path)
+        try:
+            collect_attempt(report, path, row, account_id, today)
+        except ReadError:
+            row.update(status="pending", code="DATABASE_READ_FAILED", finished_at=stamp())
+        if attempt == len(RETRY_DELAYS) or not retryable(row.get("code")):
+            if row["status"] == "pending":
+                row["status"] = "error"
+            save_report(report, path)
+            return
+        row.update(status="running", finished_at=None)
+        save_report(report, path)
+        time.sleep(RETRY_DELAYS[attempt])
+
+
+def collect_attempt(report, path, row, account_id, today):
+    snapshot = read_db(SNAPSHOT_SQL, account_id)
+    if not snapshot or "skip" in snapshot:
+        row.update(status="skipped", code=(snapshot or {}).get("skip", "LEFT_GROUP"),
+                   finished_at=stamp())
+        save_report(report, path)
+        return
+    row["proxy_id"] = snapshot["proxy"]["id"]
+    save_report(report, path)  # Persist before sending any billable traffic.
+    if now().date() != today:
+        row.update(status="skipped", code="MISSED_WINDOW", finished_at=stamp())
+        save_report(report, path)
+        return
+    started = time.monotonic()
+    try:
+        result = probe.draw(snapshot["account"], snapshot["proxy"])
+        html = result["html"]
+        valid = bool(re.search(r"<svg\b[^>]*>[\s\S]*?</svg\s*>", html, re.IGNORECASE))
+        row.update(status="ok" if valid else "review", code=None if valid else "SVG_MISSING",
+                   html=html, input_tokens=result["input_tokens"], output_tokens=result["output_tokens"])
+        if result.get("upstream_effort"):
+            row["upstream_effort"] = result["upstream_effort"]
+    except probe.ProbeError as exc:
+        code = getattr(exc, "code", str(exc))
+        row.update(status="error", code=code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,47}", code) else "PROBE_ERROR")
+    except Exception:
+        row.update(status="error", code="PROBE_ERROR")
+    finally:
+        del snapshot
+    row.update(duration_ms=round((time.monotonic() - started)*1000), finished_at=stamp())
+
+
+def retry_account(path, run_id, account_key, request_id, on_started):
+    """Under the worker lock, retry one failed row in a recent report."""
+    report = load_report(path)
+    day = next((run for run in report["days"]
+                if (run.get("run_id") or "timer-" + run["date"]) == run_id), None)
+    today = now().date()
+    if day is None or not today - timedelta(days=6) <= date.fromisoformat(day["date"]) <= today:
+        return False
+    row = next((item for item in day["rows"] if item["account"] == account_key), None)
+    if row is None:
+        return False
+    requests = row.setdefault("retry_requests", [])
+    if request_id in requests:
+        on_started()
+        return True
+    if (row["status"] not in {"error", "interrupted"} and
+            not (row["status"] == "running" and requests)):
+        return False
+    if any(day.get(key) != value for key, value in test_parameters().items()):
+        return False
+    requests.append(request_id)
+    day.update(status="running", finished_at=None, code=None)
+    row.update(status="running", code=None, finished_at=None, attempts=0, retried_at=stamp())
+    save_report(report, path)
+    on_started()
+    try:
+        collect_row(report, path, row, today)
+    finally:
+        if row["status"] == "running":
+            row.update(status="interrupted", finished_at=stamp(), code="PREVIOUS_RUN_INTERRUPTED")
+        finish_day(day)
+        save_report(report, path)
+    return True
 
 
 def main() -> int:
