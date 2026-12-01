@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+*.env
+.env*
+!*.env.example
+report*.json
+history/
+data/
+credentials/
+*.log
+*.sqlite*
+generated/

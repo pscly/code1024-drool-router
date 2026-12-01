@@ -1,5 +1,7 @@
 # Sub2API 模型质量巡检
 
+本 fork 提供[鹈鹕绘图巡检扩展及部署说明](addons/pelican-inspector/README.md)。可按账号绑定代理绘图，每天北京时间 08:00、13:00 自动巡检，管理员也可手动测试并在历史目录中对比作品。
+
 为 [Sub2API](https://github.com/Wei-Shaw/sub2api) 提供分组定时巡检、用户 Key 自助检测和结果看板。服务通过 Sub2API 的现有 API 接入，独立运行在 Docker 容器中，可通过后台的自定义菜单嵌入。接入无需修改 Sub2API 源码或直连其数据库。
 
 ## 功能
